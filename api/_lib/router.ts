@@ -141,10 +141,13 @@ const PROFILE_COLUMNS = [
 async function ensureProfile(user: AuthUser) {
   const k = db();
   const found = await k("profiles").where({ user_id: user.id }).first(PROFILE_COLUMNS);
-  if (found) return found;
+  if (found) {
+    await k("profiles").where({ user_id: user.id }).update({ email: user.email.toLowerCase() });
+    return found;
+  }
   await k.transaction(async (trx) => {
     const inserted = await trx("profiles")
-      .insert({ user_id: user.id, name: user.name })
+      .insert({ user_id: user.id, name: user.name, email: user.email.toLowerCase() })
       .onConflict("user_id")
       .ignore()
       .returning("user_id");
@@ -161,6 +164,61 @@ async function ensureProfile(user: AuthUser) {
   return k("profiles").where({ user_id: user.id }).first(PROFILE_COLUMNS);
 }
 
+// ---------- Pessoas vinculadas (espelho entre contas) ----------
+
+const FRIEND_COLUMNS = ["id", "name", "email", "status", "linked_user_id"];
+
+/** Convites feitos para o e-mail desta conta viram pedidos para ela aceitar. */
+async function resolveInvites(k: Knex, user: AuthUser) {
+  const email = user.email.toLowerCase();
+  const invites = await k("friends").whereNull("linked_user_id").where({ status: "invited" })
+    .whereRaw("lower(email) = ?", [email]).whereNot({ user_id: user.id });
+  for (const inv of invites) {
+    const owner = await k("profiles").where({ user_id: inv.user_id }).first("name");
+    await k.transaction(async (trx) => {
+      await trx("friends").where({ id: inv.id }).update({ linked_user_id: user.id });
+      await trx("friends").insert({
+        user_id: user.id,
+        name: owner?.name || "Contato",
+        email: inv.owner_email,
+        linked_user_id: inv.user_id,
+        status: "request",
+      }).onConflict(["user_id", "email"]).ignore();
+    });
+  }
+}
+
+/** Pessoa vinculada (aceita) com esse nome, se houver. */
+const linkedFriend = (k: Knex, userId: string, person: string | null) =>
+  person
+    ? k("friends").where({ user_id: userId, status: "accepted" })
+        .whereRaw("lower(trim(name)) = lower(trim(?))", [person]).whereNotNull("linked_user_id").first()
+    : Promise.resolve(undefined);
+
+/** Cria a cópia invertida na conta da outra pessoa (devo → ela me deve). */
+async function createMirror(
+  k: Knex,
+  user: AuthUser,
+  row: { id: string; kind: string; description: string; amount_cents: number; date: string; month: string; paid: boolean; person: string | null },
+) {
+  const friend = await linkedFriend(k, user.id, row.person);
+  if (!friend) return;
+  const back = await k("friends").where({ user_id: friend.linked_user_id, linked_user_id: user.id }).first("name");
+  const [copy] = await k("transactions").insert({
+    user_id: friend.linked_user_id,
+    kind: row.kind === "expense" ? "income" : "expense",
+    description: row.description,
+    amount_cents: row.amount_cents,
+    person: back?.name || user.name || user.email,
+    date: row.date,
+    month: row.month,
+    paid: row.paid,
+    mirror_of: row.id,
+    is_mirror: true,
+  }).returning("id");
+  await k("transactions").where({ id: row.id }).update({ mirror_of: copy.id });
+}
+
 // ---------- Rotas ----------
 
 type Handler = (ctx: {
@@ -174,7 +232,7 @@ type Handler = (ctx: {
 const TX_COLUMNS = [
   "id", "kind", "category_id", "account_id", "description", "amount_cents",
   "person", "date", "month", "paid", "group_id", "installment", "installments",
-  "recurrence_id",
+  "recurrence_id", "created_at", "mirror_of", "is_mirror",
 ];
 const REC_COLUMNS = [
   "id", "kind", "category_id", "account_id", "description", "amount_cents",
@@ -372,6 +430,7 @@ const routes: Record<string, Handler> = {
       const [row] = await k("transactions")
         .insert({ ...fields, user_id: user.id, date, month: firstMonth, paid, recurrence_id })
         .returning(TX_COLUMNS);
+      await createMirror(k, user, row);
       return [row];
     }
     // O valor informado é o da parcela ou o total, conforme a pessoa escolheu.
@@ -392,7 +451,9 @@ const routes: Record<string, Handler> = {
         installment: i,
         installments: count,
       });
-    return k("transactions").insert(rows).returning(TX_COLUMNS);
+    const inserted = await k("transactions").insert(rows).returning(TX_COLUMNS);
+    for (const row of inserted) await createMirror(k, user, row);
+    return inserted;
   },
 
   "PUT transactions/:id": async ({ user, k, body, id }) => {
@@ -400,10 +461,15 @@ const routes: Record<string, Handler> = {
     if (!current) throw notFound();
     // Atalho para marcar como pago sem reenviar tudo.
     if (Object.keys(body).length === 1 && "paid" in body) {
+      const paid = Boolean(body.paid);
       const [row] = await k("transactions").where({ id, user_id: user.id })
-        .update({ paid: Boolean(body.paid), updated_at: k.fn.now() }).returning(TX_COLUMNS);
+        .update({ paid, updated_at: k.fn.now() }).returning(TX_COLUMNS);
+      if (current.mirror_of)
+        await k("transactions").where({ id: current.mirror_of }).update({ paid, updated_at: k.fn.now() });
       return row;
     }
+    if (current.is_mirror)
+      throw new HttpError(403, "Lançamento compartilhado: só quem criou pode editar. Você pode marcar como pago.");
     const { account: _a, ...fields } = await moneyFields(k, user.id, body);
     const date = isDate(body.date) ? body.date : current.date;
     const month = isMonth(body.month) ? body.month : current.month;
@@ -415,7 +481,11 @@ const routes: Record<string, Handler> = {
         .update({ ...shared, updated_at: k.fn.now() });
     }
     const [row] = await k("transactions").where({ id, user_id: user.id }).update(patch).returning(TX_COLUMNS);
-    return row;
+    // Refaz o espelho com os dados novos (pessoa, valor, data...).
+    if (current.mirror_of) await k("transactions").where({ id: current.mirror_of }).delete();
+    await k("transactions").where({ id }).update({ mirror_of: null });
+    await createMirror(k, user, row);
+    return k("transactions").where({ id }).first(TX_COLUMNS);
   },
 
   "DELETE transactions/:id": async ({ user, k, id, query }) => {
@@ -427,7 +497,10 @@ const routes: Record<string, Handler> = {
     else if (current.group_id && query.scope === "next")
       q.where({ group_id: current.group_id }).where("installment", ">=", current.installment);
     else q.where({ id });
-    return { deleted: await q.delete() };
+    const doomed = await q.clone().whereNotNull("mirror_of").pluck("mirror_of");
+    const deleted = await q.delete();
+    if (doomed.length) await k("transactions").whereIn("id", doomed).delete();
+    return { deleted };
   },
 
   /** Quem me deve e a quem devo (tudo em aberto, de qualquer mês). */
@@ -435,12 +508,76 @@ const routes: Record<string, Handler> = {
     k("transactions").where({ user_id: user.id, paid: false }).whereNotNull("person")
       .orderBy("date", "desc").select(TX_COLUMNS),
 
+  // ----- Pessoas vinculadas a outra conta -----
+  "GET friends": async ({ user, k }) => {
+    await resolveInvites(k, user);
+    return k("friends").where({ user_id: user.id }).orderBy("name").select(FRIEND_COLUMNS);
+  },
+
+  /** Convida alguém pelo e-mail; só espelha depois que a pessoa aceitar. */
+  "POST friends": async ({ user, k, body }) => {
+    const name = text(body, "name", "o nome", 60)!;
+    const email = text(body, "email", "o e-mail", 120)!.toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw bad("E-mail inválido.");
+    if (email === user.email.toLowerCase()) throw bad("Esse é o seu próprio e-mail.");
+    if (await k("friends").where({ user_id: user.id }).whereRaw("lower(trim(name)) = lower(?)", [name]).first())
+      throw bad("Você já tem uma pessoa com esse nome.");
+    if (await k("friends").where({ user_id: user.id, email }).first()) throw bad("Esse e-mail já foi adicionado.");
+    const [row] = await k("friends").insert({ user_id: user.id, name, email, owner_email: user.email.toLowerCase() })
+      .returning(FRIEND_COLUMNS);
+    // Se a pessoa já usa o app, o pedido chega para ela agora.
+    const target = await k("profiles").where({ email }).first("user_id");
+    if (target) {
+      const exists = await k("friends").where({ user_id: target.user_id, email: user.email.toLowerCase() }).first();
+      if (!exists) {
+        await k("friends").insert({
+          user_id: target.user_id,
+          name: user.name || "Contato",
+          email: user.email.toLowerCase(),
+          owner_email: email,
+          linked_user_id: user.id,
+          status: "request",
+        });
+        await k("friends").where({ id: row.id }).update({ linked_user_id: target.user_id });
+      }
+    }
+    return row;
+  },
+
+  /** Aceita um pedido recebido; vale para os dois lados. */
+  "POST friends/accept": async ({ user, k, body }) => {
+    const id = body.id;
+    if (!uuid(id)) throw bad("Pedido inválido.");
+    const req = await k("friends").where({ id, user_id: user.id, status: "request" }).first();
+    if (!req) throw notFound();
+    const name = text(body, "name", "o nome", 60, false) ?? req.name;
+    await k.transaction(async (trx) => {
+      await trx("friends").where({ id }).update({ name, status: "accepted" });
+      await trx("friends").where({ user_id: req.linked_user_id, linked_user_id: user.id }).update({ status: "accepted" });
+    });
+    return { ok: true };
+  },
+
+  /** Remove o vínculo dos dois lados (lançamentos já espelhados continuam). */
+  "DELETE friends/:id": async ({ user, k, id }) => {
+    const row = await k("friends").where({ id, user_id: user.id }).first();
+    if (!row) throw notFound();
+    await k("friends").where({ id }).delete();
+    if (row.linked_user_id) await k("friends").where({ user_id: row.linked_user_id, linked_user_id: user.id }).delete();
+    return { deleted: 1 };
+  },
+
   /** Quita tudo em aberto com uma pessoa. */
   "POST people/settle": async ({ user, k, body }) => {
     const person = text(body, "person", "a pessoa", 60)!;
-    const n = await k("transactions").where({ user_id: user.id, paid: false })
-      .whereRaw("lower(trim(person)) = lower(?)", [person])
-      .update({ paid: true, updated_at: k.fn.now() });
+    const month = body.month == null ? null : String(body.month);
+    if (month !== null && !isMonth(month)) throw bad("Mês inválido.");
+    const q = k("transactions").where({ user_id: user.id, paid: false })
+      .whereRaw("lower(trim(person)) = lower(?)", [person]);
+    if (month) q.where({ month });
+    const mirrors = await q.clone().whereNotNull("mirror_of").pluck("mirror_of");
+    const n = await q.update({ paid: true, updated_at: k.fn.now() });
+    if (mirrors.length) await k("transactions").whereIn("id", mirrors).update({ paid: true, updated_at: k.fn.now() });
     return { updated: n };
   },
 

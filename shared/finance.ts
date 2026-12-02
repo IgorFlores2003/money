@@ -48,6 +48,8 @@ export interface Transaction extends MoneyFields {
   installment: number | null;
   installments: number | null;
   recurrence_id: string | null;
+  /** Quando foi lançado (ordem de lançamento). */
+  created_at?: string;
 }
 
 export interface Recurrence extends MoneyFields {

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { RiCameraLine, RiSearchLine } from "react-icons/ri";
 import { brl, type Entry } from "../../../shared/finance";
 import { post, put } from "../../api";
@@ -10,24 +10,58 @@ import { useStore } from "../../store";
 import EntryRow from "./EntryRow";
 
 type Filter = "all" | "expense" | "income";
+type Sort = "date" | "alpha" | "created" | "amount";
+
+const SORTS: { value: Sort; label: string }[] = [
+  { value: "date", label: "Data" },
+  { value: "alpha", label: "Ordem alfabética" },
+  { value: "created", label: "Ordem de lançamento" },
+  { value: "amount", label: "Valor (maior primeiro)" },
+];
+
+const SORTERS: Record<Sort, (a: Entry, b: Entry) => number> = {
+  date: () => 0, // já vem ordenado por data
+  alpha: (a, b) => a.description.localeCompare(b.description, "pt-BR"),
+  created: (a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""),
+  amount: (a, b) => b.amount_cents - a.amount_cents,
+};
 
 export default function Entries() {
-  const { entries, categories, loadingMonth, summary, reload } = useStore();
-  const { editEntry, importPhoto } = useNav();
+  const { entries, categories, accounts, loadingMonth, summary, reload } = useStore();
+  const { editEntry, importPhoto, hintKind } = useNav();
   const [filter, setFilter] = useState<Filter>("all");
   const [category, setCategory] = useState("");
   const [search, setSearch] = useState("");
+  const [account, setAccount] = useState("");
+  // "" = todos, "any" = qualquer pessoa, senão o nome da pessoa.
+  const [person, setPerson] = useState("");
+  const [sort, setSort] = useState<Sort>("date");
   const { error, run } = useAction();
 
-  const q = search.trim().toLowerCase();
-  const list = entries.filter(
-    (e) =>
-      (filter === "all" || e.kind === filter) &&
-      (!category || e.category_id === category) &&
-      (!q || e.description.toLowerCase().includes(q) || e.person?.toLowerCase().includes(q)),
+  // Com "Receitas" filtrado, o botão de adicionar já abre como receita.
+  useEffect(() => {
+    hintKind(filter === "income" ? "income" : undefined);
+    return () => hintKind(undefined);
+  }, [filter, hintKind]);
+
+  const people = useMemo(
+    () => [...new Set(entries.map((e) => e.person?.trim()).filter(Boolean))].sort() as string[],
+    [entries],
   );
+
+  const q = search.trim().toLowerCase();
+  const list = entries
+    .filter(
+      (e) =>
+        (filter === "all" || e.kind === filter) &&
+        (!category || e.category_id === category) &&
+        (!account || e.account_id === account) &&
+        (!person || (person === "any" ? !!e.person : e.person?.trim() === person)) &&
+        (!q || e.description.toLowerCase().includes(q) || e.person?.toLowerCase().includes(q)),
+    )
+    .sort(SORTERS[sort]);
   const byDate = new Map<string, Entry[]>();
-  for (const e of list) byDate.set(e.date, [...(byDate.get(e.date) ?? []), e]);
+  for (const e of list) byDate.set(sort === "date" ? e.date : "", [...(byDate.get(sort === "date" ? e.date : "") ?? []), e]);
   const total = list.reduce((t, e) => t + (e.kind === "income" ? e.amount_cents : -e.amount_cents), 0);
 
   const togglePaid = (e: Entry) =>
@@ -105,6 +139,32 @@ export default function Entries() {
               ))}
           </select>
         </div>
+        <div className="grid grid-cols-3 gap-2">
+          <select className="field" aria-label="Cartão ou conta" value={account} onChange={(e) => setAccount(e.target.value)}>
+            <option value="">Cartões e contas</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+          <select className="field" aria-label="Pessoa" value={person} onChange={(e) => setPerson(e.target.value)}>
+            <option value="">Pessoas</option>
+            <option value="any">Com alguém</option>
+            {people.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+          <select className="field" aria-label="Ordenar" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+            {SORTS.map((s) => (
+              <option key={s.value} value={s.value}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       <ErrorNote>{error}</ErrorNote>
@@ -122,9 +182,11 @@ export default function Entries() {
         <>
           {[...byDate].map(([date, items]) => (
             <section key={date}>
-              <h2 className="mb-2 px-1 text-sm font-medium text-ink-500">
-                {formatDate(date, { weekday: "short", day: "2-digit", month: "short" })}
-              </h2>
+              {date && (
+                <h2 className="mb-2 px-1 text-sm font-medium text-ink-500">
+                  {formatDate(date, { weekday: "short", day: "2-digit", month: "short" })}
+                </h2>
+              )}
               <ul className="card divide-y divide-line p-0!">
                 {items.map((e) => (
                   <EntryRow key={e.id} entry={e} onTogglePaid={() => togglePaid(e)} onOpen={() => editEntry(e)} />

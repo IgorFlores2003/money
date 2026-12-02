@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { api } from "../../api";
 import type { Kind } from "../../../shared/finance";
 import { Segmented } from "../../components";
 import { useStore } from "../../store";
@@ -17,10 +18,17 @@ export default function PersonField({
   onChange: (v: string | null) => void;
 }) {
   const { transactions } = useStore();
+  const [linked, setLinked] = useState<string[]>([]);
+  useEffect(() => {
+    api<{ name: string; status: string }[]>("friends")
+      .then((f) => setLinked(f.filter((x) => x.status === "accepted").map((x) => x.name)))
+      .catch(() => {});
+  }, []);
   const known = useMemo(
-    () => [...new Set(transactions.map((t) => t.person).filter(Boolean))] as string[],
-    [transactions],
+    () => [...new Set([...linked, ...transactions.map((t) => t.person).filter(Boolean)])] as string[],
+    [transactions, linked],
   );
+  const isLinked = value !== null && linked.some((n) => n.toLowerCase() === value.trim().toLowerCase());
 
   return (
     <div className="flex flex-col gap-3">
@@ -44,6 +52,9 @@ export default function PersonField({
             value={value}
             onChange={(e) => onChange(e.target.value)}
           />
+          {isLinked && (
+            <p className="text-sm text-brand-700">Conta vinculada: este lançamento também aparece para {value}.</p>
+          )}
           <datalist id="people">
             {known.map((p) => (
               <option key={p} value={p} />

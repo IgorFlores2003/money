@@ -6,7 +6,7 @@ import {
   RiTeamLine,
   RiTimerLine,
 } from "react-icons/ri";
-import type { Entry } from "../shared/finance";
+import type { Entry, Kind } from "../shared/finance";
 
 export type Tab = "home" | "entries" | "work" | "people" | "settings";
 
@@ -28,6 +28,8 @@ interface Nav {
   editEntry: (draft?: Draft) => void;
   /** Abre o lançamento por foto. */
   importPhoto: () => void;
+  /** Tipo pré-selecionado ao abrir um novo lançamento (ex.: receita). */
+  hintKind: (kind: Kind | undefined) => void;
 }
 
 export const NavContext = createContext<Nav | null>(null);

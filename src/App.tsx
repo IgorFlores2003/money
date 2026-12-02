@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "@supabase/supabase-js";
+import type { Kind } from "../shared/finance";
 import { StoreProvider, useStore } from "./store";
 import { NavContext, TABS, type Draft, type Tab } from "./navigation";
 import { BottomNav, ErrorNote, SideNav } from "./components";
@@ -44,8 +45,17 @@ function Shell() {
     window.scrollTo(0, 0);
   }, [tab]);
 
+  const kindHint = useRef<Kind | undefined>(undefined);
   const nav = useMemo(
-    () => ({ tab, go: setTab, editEntry: (d?: Draft) => setDraft(d ?? {}), importPhoto: () => setPhoto(true) }),
+    () => ({
+      tab,
+      go: setTab,
+      editEntry: (d?: Draft) => setDraft(d ?? (kindHint.current ? { kind: kindHint.current } : {})),
+      importPhoto: () => setPhoto(true),
+      hintKind: (k: Kind | undefined) => {
+        kindHint.current = k;
+      },
+    }),
     [tab],
   );
   const Screen = SCREENS[tab];
